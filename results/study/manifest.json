@@ -1,0 +1,44 @@
+{
+  "seeds": [
+    17,
+    29,
+    43
+  ],
+  "rounds": 12,
+  "local_epochs": 1,
+  "scenarios": [
+    "nominal",
+    "stressed"
+  ],
+  "noise_levels": [
+    0.8,
+    1.2,
+    1.8
+  ],
+  "delta": 1e-05,
+  "candidate_train_windows_per_mine": {
+    "A": 16800,
+    "B": 19200,
+    "C": 21600
+  },
+  "test_windows_per_mine": 2400,
+  "target_batch_size": 256,
+  "model_bytes": 2008,
+  "steps": 12,
+  "channels": [
+    "stress_mpa",
+    "vibration_mm_s",
+    "acoustic_hits",
+    "microseismic_energy_j"
+  ],
+  "package_versions": {
+    "numpy": "2.0.2",
+    "pandas": "2.3.3",
+    "matplotlib": "3.9.4",
+    "scikit-learn": "1.6.1",
+    "torch": "2.8.0",
+    "flwr": "1.17.0",
+    "opacus": "1.5.4"
+  },
+  "privacy_randomness": "Independent unrecorded per-site PyTorch generator seeds"
+}

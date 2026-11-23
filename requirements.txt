@@ -1,0 +1,7 @@
+numpy==2.0.2
+pandas==2.3.3
+matplotlib==3.9.4
+scikit-learn==1.6.1
+torch==2.8.0
+flwr==1.17.0
+opacus==1.5.4
