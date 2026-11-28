@@ -1,5 +1,7 @@
 # Rockburst simulation results
 
+This report records the original run and its loader-derived Poisson sampling rates. The [privacy accounting follow-up](../privacy-audit/REPORT.md) uses the exact delivered-window sampling rate and includes learning-rate compensation.
+
 Metrics are replicate means on independent synthetic test windows. Precision, recall and F1 use the alert class.
 
 ## Sample sizes

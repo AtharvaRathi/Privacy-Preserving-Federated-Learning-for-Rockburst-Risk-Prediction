@@ -34,18 +34,34 @@ def simulate(ns3, mine, scenario, seed, rounds, model_bytes, output):
         command.extend(f"--{key}={value}" for key, value in flags.items())
         subprocess.run(command, cwd=ns3, check=True)
         shutil.copyfile(trace_path, output)
-    trace = pd.read_csv(output)
+    return read_trace(output, mine.windows, rounds, model_bytes)
+
+
+def read_trace(path, windows, rounds, model_bytes):
+    trace = pd.read_csv(path)
     summary = trace.loc[trace.kind == "summary"].iloc[0]
     packets = trace.loc[trace.kind != "summary"]
-    delivered = packets.loc[packets.received_s >= 0]
-    received = {
-        kind: delivered.loc[delivered.kind == kind].groupby("index").size().to_dict()
-        for kind in ("up", "down")
-    }
-    fragments = int(summary.bytes)
-    down = np.array([received["down"].get(r, 0) == fragments for r in range(rounds)])
-    up = np.array([received["up"].get(r, 0) == fragments for r in range(rounds)])
-    sensor_ids = delivered.loc[delivered.kind == "sensor", "index"].to_numpy(dtype=int)
+    fragments = (model_bytes + 999) // 1000
+    expected_sizes = [min(1000, model_bytes - i * 1000) + 12 for i in range(fragments)]
+    if int(summary.bytes) != fragments or not packets.kind.isin(("sensor", "up", "down")).all():
+        raise ValueError(f"Invalid transfer schema in {path}")
+    sensor = packets.loc[packets.kind == "sensor"]
+    if not np.array_equal(sensor["index"], np.arange(windows)):
+        raise ValueError(f"Sensor sequence must uniquely enumerate candidate windows in {path}")
+    complete = {}
+    for kind in ("down", "up"):
+        groups = {r: group for r, group in packets.loc[packets.kind == kind].groupby("index")}
+        expected = set(range(rounds)) if kind == "down" else set(np.flatnonzero(complete["down"]))
+        if groups.keys() != expected:
+            raise ValueError(f"Unexpected {kind} round schedule in {path}")
+        complete[kind] = np.zeros(rounds, dtype=bool)
+        for r, group in groups.items():
+            # The sender logs once per chunk in order. The receiver deduplicates by packet sequence.
+            if group.sort_values("sent_s").bytes.tolist() != expected_sizes:
+                raise ValueError(f"Invalid {kind} chunk sequence in round {r} of {path}")
+            complete[kind][r] = (group.received_s >= 0).all()
+    down, up = complete["down"], complete["up"]
+    sensor_ids = sensor.loc[sensor.received_s >= 0, "index"].to_numpy(dtype=int)
     metrics = []
     for kind in ("sensor", "down", "up", "all"):
         sent = packets if kind == "all" else packets.loc[packets.kind == kind]
@@ -60,6 +76,8 @@ def simulate(ns3, mine, scenario, seed, rounds, model_bytes, output):
             "latency_ms": delay.mean(),
             "latency_p95_ms": delay.quantile(0.95),
             "throughput_kbps": got.bytes.sum() * 8 / summary.sent_s / 1000,
+            "offered_kbps": sent.bytes.sum() * 8 / summary.sent_s / 1000,
+            "delivered_udp_bytes": got.bytes.sum(),
             "tunnel_radio_energy_j": summary.received_s if kind == "all" else np.nan,
             "simulation_seconds": summary.sent_s,
         })

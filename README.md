@@ -19,6 +19,26 @@ Accuracy and F1 are means over three replicates. Fixed clipping achieved higher 
 
 [Privacy–utility plot](results/study/privacy_utility.png) · [Sensor network plot](results/study/sensor_network.png)
 
+## Privacy accounting audit
+
+[Follow-up report](results/privacy-audit/REPORT.md) · [Per-seed paired F1](results/privacy-audit/paired_f1.csv) · [Site accountant checks](results/privacy-audit/accountant_checks.csv) · [Bernoulli baseline](results/privacy-audit/bernoulli.csv)
+
+The current runner uses the exact Poisson inclusion probability `q = min(256, N)/N` for each trained site, where `N` counts delivered windows. It takes `ceil(N / min(256, N))` optimizer steps per local epoch. A one-window site has `q = 1` and one step per epoch. A site with zero received windows or an incomplete model download takes zero steps. Each site's RDP accountant accumulates every optimizer step across rounds, including rounds with partial or failed uploads. The per-replicate result is the maximum of the sites' final budgets. The original results in `results/study` used Opacus's loader-derived `q = 1 / ceil(N / min(256, N))`.
+
+The adaptive scaled arm uses `0.24 × 0.95 / C` as its learning rate. Fixed clipping and unscaled adaptive clipping use 0.24. All arms share initialization, synthetic train/test partitions, network traces and local-epoch settings per replicate. The scaling experiment varies the learning rate at the same clipping threshold and noise multiplier as unscaled adaptive clipping.
+
+The packet trace uses a global sequence within an ns-3 mine simulation. For sensor packets, window index `i` is sent by sensor `i % 4` (zero-based). For model packets, direction and zero-based round identify a transfer, and send order identifies its chunks. The 502 float32 weights occupy 2,008 raw bytes, split into 1,000, 1,000 and 8 data bytes. The ns-3 application attaches a 12-byte sequence/timestamp header to each chunk. UDP/IP and lower-layer headers are outside the reported application throughput, and PyTorch checkpoint files also contain storage metadata.
+
+For the focused follow-up with existing traces:
+
+```bash
+python -m rockburst.experiment --replay-traces results/study/traces \
+  --noise-levels 1.2 --log-clipping --output runs/privacy-audit
+python -m unittest discover -s tests -v
+```
+
+The optional clipping fractions describe the sampled gradients before noise. Use these diagnostics only with synthetic data. They are outside the computed privacy guarantee.
+
 ## Run the study
 
 Install Python 3.9–3.12, a C++ compiler, CMake and Ninja. Download and extract the [ns-3.43 release archive](https://www.nsnam.org/releases/ns-allinone-3.43.tar.bz2), then configure the inner ns-3 source tree.

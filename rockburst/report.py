@@ -37,7 +37,9 @@ def create_report(output, tables):
 
     fig, axes = plt.subplots(1, 2, figsize=(10, 4), sharey=True, layout="constrained")
     for ax, (scenario, frame) in zip(axes, pooled.groupby("scenario", sort=False)):
-        for method, marker in (("fixed", "o"), ("adaptive", "s")):
+        for method, marker in (("fixed", "o"), ("adaptive", "s"), ("adaptive_scaled", "^")):
+            if (scenario, method) not in budget.index.droplevel("noise"):
+                continue
             epsilon = budget.loc[(scenario, method), "mean"]
             utility = frame.loc[frame.method == method].groupby("noise")["f1"].mean()
             ax.plot(epsilon, utility.reindex(epsilon.index), marker=marker, label=method)
@@ -69,24 +71,25 @@ def create_report(output, tables):
                      f"{row.received_train_windows:,} | {row.test_windows:,} |")
     lines += [
         "", "## Prediction and privacy", "",
-        "| Scenario | Method | Noise | Accuracy | Precision | Recall | F1 | F1 loss | Mean worst-site ε |",
+        "| Scenario | Method | Noise | Accuracy | Precision | Recall | F1 mean ± SD | F1 loss | Mean worst-site ε |",
         "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for index, row in avg.iterrows():
         scenario, method, noise = index
         epsilon = f"{budget.loc[index, 'mean']:.3f}" if index in budget.index else "—"
-        loss = f"{row.f1_loss_vs_fedavg:+.3f}" if method in ("fixed", "adaptive") else "—"
+        loss = f"{row.f1_loss_vs_fedavg:+.3f}" if index in budget.index else "—"
+        f1 = f"{row.f1:.3f} ± {row.f1_sd:.3f}" if group.size().loc[index] > 1 else f"{row.f1:.3f}"
         lines.append(f"| {scenario} | {method} | {noise:g} | {row.accuracy:.3f} | "
-                     f"{row.precision:.3f} | {row.recall:.3f} | {row.f1:.3f} | {loss} | {epsilon} |")
+                     f"{row.precision:.3f} | {row.recall:.3f} | {f1} | {loss} | {epsilon} |")
     lines += ["", "Positive F1 loss indicates lower utility than paired non-private FedAvg. "
               "Each ε averages the maximum site budget in each replicate at δ = 10⁻⁵.", "",
               "## Network", "",
-              "| Scenario | Traffic | Delivery ratio | Packets lost | Latency (ms) | Throughput (kb/s) | Tunnel energy (J) |",
+              "| Scenario | Traffic | Delivery ratio | Packets lost | Latency (ms) | Offered (kb/s) | Delivered (kb/s) | Duration (s) | Tunnel energy (J) |",
               "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
     for (scenario, traffic), row in network_stats.iterrows():
         energy = f"{row.tunnel_radio_energy_j:.2f}" if traffic == "all" else "—"
         lines.append(f"| {scenario} | {traffic} | {row.pdr:.5f} | {row.packets_lost:.1f} | "
-                     f"{row.latency_ms:.2f} | {row.throughput_kbps:.2f} | {energy} |")
+                     f"{row.latency_ms:.2f} | {row.offered_kbps:.2f} | {row.throughput_kbps:.2f} | {row.simulation_seconds:.2f} | {energy} |")
     lines += ["", "Network metrics average over mines and replicates. All federated methods use "
               "the same trace and fixed-size weights per scenario and replicate. Privacy changes "
               "the parameter values, while network traffic and energy remain identical in each comparison.", ""]

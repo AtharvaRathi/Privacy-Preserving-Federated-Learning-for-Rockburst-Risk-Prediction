@@ -1,10 +1,14 @@
 """Site-local optimization and model-only Flower FedAvg."""
 import copy
+import math
 
 import numpy as np
 import torch
 from flwr.server.strategy.aggregate import aggregate
-from opacus import PrivacyEngine
+from opacus.accountants import RDPAccountant
+from opacus.grad_sample import GradSampleModule
+from opacus.optimizers import DPOptimizer
+from opacus.utils.uniform_sampler import UniformWithReplacementSampler
 from sklearn.metrics import accuracy_score, precision_recall_fscore_support
 from torch import nn
 from torch.nn import functional as F
@@ -12,6 +16,9 @@ from torch.utils.data import DataLoader
 
 DELTA = 1e-5
 BATCH_SIZE = 256
+FIXED_CLIP = 0.95
+LEARNING_RATE = 0.24
+PRIVATE_METHODS = ('fixed', 'adaptive', 'adaptive_scaled')
 
 
 def model():
@@ -26,30 +33,50 @@ def model():
     )
 
 
-def fit(start, data, generator, epochs, privacy=None, noise=None, clip=None):
+def fit(start, data, generator, epochs, privacy=None, noise=None, clip=None,
+        learning_rate=LEARNING_RATE, diagnostics=None, log_clipping=False):
     net = copy.deepcopy(start).train()
-    optimizer = torch.optim.SGD(net.parameters(), lr=0.24)
-    loader = DataLoader(data, batch_size=min(BATCH_SIZE, len(data)), shuffle=True, generator=generator)
-    if privacy is not None:
-        net, optimizer, loader = privacy.make_private(
-            module=net,
-            optimizer=optimizer,
-            data_loader=loader,
-            noise_multiplier=noise,
-            max_grad_norm=clip,
-            noise_generator=generator,
+    optimizer = torch.optim.SGD(net.parameters(), lr=learning_rate)
+    batch_size = min(BATCH_SIZE, len(data))
+    if privacy is None:
+        loader = DataLoader(data, batch_size=batch_size, shuffle=True, generator=generator)
+    else:
+        sample_rate = batch_size / len(data)
+        sampler = UniformWithReplacementSampler(
+            num_samples=len(data), sample_rate=sample_rate, generator=generator,
+            steps=math.ceil(len(data) / batch_size),
         )
+        net = GradSampleModule(net)
+        optimizer = DPOptimizer(
+            optimizer, noise_multiplier=noise, max_grad_norm=clip,
+            expected_batch_size=batch_size, generator=generator,
+        )
+        optimizer.attach_step_hook(privacy.get_optimizer_hook_fn(sample_rate=sample_rate))
+    steps = sampled = clipped = 0
     for _ in range(epochs):
+        if privacy is not None:
+            loader = (data[indices] for indices in sampler)
         for x, y in loader:
             optimizer.zero_grad()
-            # Poisson sampling can return an empty batch. Step still adds noise.
             scores = net(x)
-            if len(y):
-                loss = F.cross_entropy(scores, y, ignore_index=-1, reduction="sum") / len(y)
-            else:
-                loss = scores.sum()
+            loss = F.cross_entropy(scores, y, ignore_index=-1, reduction="sum") / max(len(y), 1)
             loss.backward()
+            if privacy is not None and log_clipping and len(y):
+                norms = torch.stack([
+                    p.grad_sample.flatten(start_dim=1).norm(2, dim=1)
+                    for p in net.parameters()
+                ]).norm(2, dim=0)
+                clipped += (norms > clip).sum().item()
+                sampled += len(y)
             optimizer.step()
+            steps += 1
+    if diagnostics is not None:
+        diagnostics.update(optimizer_steps=steps,
+                           sample_rate=sample_rate if privacy is not None else None,
+                           expected_batch_size=batch_size,
+                           sampled_gradients=sampled if privacy is not None and log_clipping else None,
+                           clipped_gradients=clipped if privacy is not None and log_clipping else None,
+                           clipped_fraction=clipped / sampled if sampled else None)
     return net.to_standard_module() if privacy is not None else net
 
 
@@ -87,15 +114,15 @@ def adaptive_clip(depth_m, sensor_pdr):
                          0.30, 0.95))
 
 
-def federated(start, sites, rounds, epochs, method, noise, seed):
+def federated(start, sites, rounds, epochs, method, noise, seed, log_clipping=False):
     net = copy.deepcopy(start)
     generators = [torch.Generator().manual_seed(seed + i) for i in range(len(sites))]
-    private = method in ("fixed", "adaptive")
+    private = method in PRIVATE_METHODS
     if private:
         for generator in generators:
             generator.seed()
 
-    engines = [PrivacyEngine(accountant="rdp") for _ in sites] if private else [None] * len(sites)
+    accountants = [RDPAccountant() for _ in sites] if private else [None] * len(sites)
     history = []
     audit = []
     for r in range(rounds):
@@ -103,19 +130,24 @@ def federated(start, sites, rounds, epochs, method, noise, seed):
         for i, (mine, training, _, down, up) in enumerate(sites):
             clip = adaptive_clip(mine.depth_m, len(training) / mine.windows)
             if method == "fixed":
-                clip = 0.95
+                clip = FIXED_CLIP
             trained = bool(len(training) and down[r])
             accepted = bool(trained and up[r])
+            lr = LEARNING_RATE * FIXED_CLIP / clip if method == "adaptive_scaled" else LEARNING_RATE
+            details = {"optimizer_steps": 0, "sample_rate": None, "expected_batch_size": None}
             if trained:
-                local = fit(net, training, generators[i], epochs, engines[i], noise, clip)
+                local = fit(net, training, generators[i], epochs, accountants[i], noise, clip,
+                            lr, details, log_clipping=log_clipping)
                 if accepted:
                     updates.append((weights(local), len(training)))
             audit.append({
                 "round": r + 1, "mine": mine.name, "depth_m": mine.depth_m,
                 "training_windows": len(training), "down_complete": bool(down[r]),
                 "trained": trained, "up_complete": bool(up[r]), "accepted": accepted,
-                "clip": clip if private else None,
-                "noise_std_sum": noise * clip if private else None,
+                "clip": clip if private and trained else None,
+                "learning_rate": lr if trained else None,
+                **details,
+                "noise_std_sum": noise * clip if private and trained else None,
             })
         fedavg(net, updates)
         history.append({
@@ -123,6 +155,6 @@ def federated(start, sites, rounds, epochs, method, noise, seed):
             **metrics([predict(net, test) for _, _, test, _, _ in sites]),
         })
     epsilons = [
-        engine.get_epsilon(DELTA) if len(engine.accountant) else 0.0 for engine in engines
+        accountant.get_epsilon(DELTA) if len(accountant) else 0.0 for accountant in accountants
     ] if private else [None] * len(sites)
     return net, history, audit, epsilons
